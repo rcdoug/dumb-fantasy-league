@@ -366,7 +366,7 @@ function renderChart() {
   const svg = $('chart');
   const wrap = $('chartWrap');
   const W = wrap.clientWidth || 800, H = 300;
-  const m = { top: 12, right: 16, bottom: 30, left: 48 };
+  const m = { top: 12, right: 40, bottom: 30, left: 48 };
   const iw = W - m.left - m.right, ih = H - m.top - m.bottom;
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   const weeks = CONFIG.weeks;
