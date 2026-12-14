@@ -1,0 +1,30 @@
+# Dumb Fantasy League – Best Ball Leaderboard
+
+A single web page (`index.html`) that reads the league straight from the Sleeper API and scores it as best ball:
+
+- Each week, every team gets its **best possible lineup** (2 QB, 1 RB, 1 WR, 1 TE, 10 FLEX) from its 20 players, using the league's PPR scoring.
+- Scoring weeks: **Week 14 → Week 18, then Wild Card, Divisional, Conference, Super Bowl.** Highest total wins.
+- The CPU-drafted 6th roster (no manager) is ignored.
+- Refreshes every 3 minutes while the page is open.
+
+There is no server or database: friends' browsers call Sleeper directly, so any static host works.
+
+## Run locally
+
+```powershell
+python -m http.server 8765
+```
+
+Then open http://localhost:8765. (Double-clicking `index.html` also works.)
+
+## Change settings
+
+Edit the `CONFIG` block near the top of the `<script>` in `index.html` (league ID, season, which weeks count).
+
+## Host it for free
+
+**GitHub Pages:** push this folder to a GitHub repo → Settings → Pages → Deploy from branch `main` / root. URL: `https://<user>.github.io/<repo>/`.
+
+**Netlify Drop:** drag this folder onto https://app.netlify.com/drop.
+
+**Cloudflare Pages:** connect the repo, no build command, output directory `/`.
