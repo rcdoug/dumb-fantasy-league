@@ -5,6 +5,7 @@ A single web page (`index.html`) that reads the league straight from the Sleeper
 - Each week, every team gets its **best possible lineup** (2 QB, 1 RB, 1 WR, 1 TE, 10 FLEX) from its 20 players, using the league's PPR scoring.
 - Scoring weeks: **Week 14 → Week 18, then Wild Card, Divisional, Conference, Super Bowl.** Highest total wins.
 - The CPU-drafted 6th roster (no manager) is ignored.
+- **Roster locks:** a player's points for a week go to whichever team had him when his game kicked off. The page replays the draft plus every Sleeper add/drop/trade in time order, and gets kickoff times from ESPN's public scoreboard. (Sleeper doesn't lock anything itself because the league is set up as a 2027-season league.)
 - Refreshes every 3 minutes while the page is open.
 
 There is no server or database: friends' browsers call Sleeper directly, so any static host works.

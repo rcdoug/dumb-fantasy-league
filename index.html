@@ -101,6 +101,7 @@
   tr.divider td { padding: 6px 10px; font-size: 12px; font-weight: 600; color: var(--text-secondary); background: var(--surface-2); text-transform: uppercase; letter-spacing: 0.04em; }
   .pos { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: var(--surface-2); color: var(--text-secondary); min-width: 30px; text-align: center; }
   .err { color: #c0392b; }
+  .tag { display: inline-block; margin-left: 6px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--text-tertiary); vertical-align: 1px; }
   .foot { color: var(--text-tertiary); font-size: 12px; margin-top: 24px; }
   .summary { display: flex; flex-wrap: wrap; gap: 24px; margin-bottom: 14px; }
   .summary div { font-size: 13px; color: var(--text-secondary); }
@@ -186,7 +187,16 @@ const SLOT_LABEL = { SUPER_FLEX: 'SFLEX', WRRB_FLEX: 'W/R', REC_FLEX: 'W/T' };
 
 // ───────────────────────── Data loading ─────────────────────────
 const API = 'https://api.sleeper.app/v1';
-const state = { league: null, teams: [], players: {}, stats: [], slots: [], selectedTeam: null, selectedWeek: null, loadedAt: null };
+const ESPN = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
+const state = {
+  league: null, teams: [], players: {}, stats: [], slots: [],
+  draftOwner: {},      // player_id -> roster_id from the draft
+  transactions: [],    // completed adds/drops/trades, oldest first
+  history: {},         // player_id -> [{ t, rid }] ownership timeline
+  kickoffs: [],        // per scoring week: { teams: {NFL abbr -> kickoff ms}, last, final, ok }
+  warnings: [],
+  selectedTeam: null, selectedWeek: null, loadedAt: null,
+};
 
 async function getJSON(url) {
   const res = await fetch(url, { cache: 'no-store' });
@@ -202,12 +212,13 @@ async function loadLeague() {
   state.league = league;
   state.slots = league.roster_positions.filter(s => s !== 'BN' && s !== 'IR' && s !== 'TAXI');
 
-  // Player names/positions: the draft has metadata for every drafted player.
+  // The draft is the starting roster, and its metadata names every drafted player.
   if (league.draft_id) {
     const picks = await getJSON(`${API}/draft/${league.draft_id}/picks`);
     for (const p of picks) {
       const m = p.metadata || {};
       state.players[p.player_id] = { name: `${m.first_name || ''} ${m.last_name || ''}`.trim(), pos: [m.position], team: m.team || 'FA' };
+      state.draftOwner[p.player_id] = p.roster_id;
     }
   }
   const userById = Object.fromEntries(users.map(u => [u.user_id, u]));
@@ -225,14 +236,49 @@ async function loadLeague() {
     })
     .sort((a, b) => a.rosterId - b.rosterId);
   state.teams.forEach((t, i) => { t.color = `var(--series-${i + 1})`; });
+}
 
-  // Anyone added after the draft: look them up individually.
-  const missing = [...new Set(state.teams.flatMap(t => t.playerIds))].filter(pid => !state.players[pid]);
-  await Promise.all(missing.map(async pid => {
+// Current rosters (who is on each team right now).
+async function loadRosters() {
+  const rosters = await getJSON(`${API}/league/${CONFIG.leagueId}/rosters`);
+  const byId = Object.fromEntries(rosters.map(r => [r.roster_id, r.players || []]));
+  state.teams.forEach(t => { t.playerIds = byId[t.rosterId] || t.playerIds; });
+}
+
+// Every completed add/drop/trade. Sleeper files them by "leg" (the league's week counter).
+async function loadTransactions() {
+  const lastLeg = Math.max(1, state.league.settings?.leg || 1, ...CONFIG.weeks.filter(w => w.type === 'regular').map(w => w.week));
+  const legs = Array.from({ length: lastLeg + 1 }, (_, i) => i);
+  const all = (await Promise.all(legs.map(l => getJSON(`${API}/league/${CONFIG.leagueId}/transactions/${l}`).catch(() => [])))).flat();
+  const seen = new Set();
+  state.transactions = all
+    .filter(t => t.status === 'complete' && !seen.has(t.transaction_id) && seen.add(t.transaction_id))
+    .sort((a, b) => (a.status_updated || a.created) - (b.status_updated || b.created));
+}
+
+// Kickoff time of every NFL game in each scoring week, from ESPN's public scoreboard.
+const ESPN_TEAM_FIX = { WSH: 'WAS' };
+async function loadKickoffs() {
+  await Promise.all(CONFIG.weeks.map(async (w, wi) => {
+    const prev = state.kickoffs[wi];
+    if (prev && prev.final) return;           // finished weeks never change
+    const seasontype = w.type === 'post' ? 3 : 2;
+    const week = w.type === 'post' && w.week === 4 ? 5 : w.week;   // ESPN's postseason week 4 is the Pro Bowl
     try {
-      const p = await getJSON(`https://api.sleeper.com/players/nfl/${pid}`);
-      state.players[pid] = { name: `${p.first_name} ${p.last_name}`, pos: p.fantasy_positions || [p.position], team: p.team || 'FA' };
-    } catch { state.players[pid] = { name: `Player ${pid}`, pos: [], team: '' }; }
+      const d = await getJSON(`${ESPN}?dates=${CONFIG.season}&seasontype=${seasontype}&week=${week}`);
+      const teams = {};
+      let last = null, final = d.events?.length > 0;
+      for (const ev of d.events || []) {
+        const comp = ev.competitions[0];
+        const t = Date.parse(comp.date || ev.date);
+        for (const c of comp.competitors) teams[ESPN_TEAM_FIX[c.team.abbreviation] || c.team.abbreviation] = t;
+        last = Math.max(last ?? t, t);
+        if (!comp.status?.type?.completed) final = false;
+      }
+      state.kickoffs[wi] = { teams, last, final, ok: true };
+    } catch {
+      state.kickoffs[wi] = prev || { teams: {}, last: null, final: false, ok: false };
+    }
   }));
 }
 
@@ -241,6 +287,58 @@ async function loadStats() {
     getJSON(`${API}/stats/nfl/${w.type}/${CONFIG.season}/${w.week}`).catch(() => ({}))
   ));
   state.loadedAt = new Date();
+}
+
+// Look up anyone we don't have a name/position for (free-agent pickups).
+async function loadMissingPlayers() {
+  const ids = new Set([...Object.keys(state.history), ...state.teams.flatMap(t => t.playerIds)]);
+  const missing = [...ids].filter(pid => !state.players[pid]);
+  await Promise.all(missing.map(async pid => {
+    try {
+      const p = await getJSON(`https://api.sleeper.com/players/nfl/${pid}`);
+      state.players[pid] = { name: `${p.first_name} ${p.last_name}`, pos: p.fantasy_positions || [p.position], team: p.team || 'FA' };
+    } catch { state.players[pid] = { name: `Player ${pid}`, pos: [], team: '' }; }
+  }));
+}
+
+// ───────────────────────── Roster history ─────────────────────────
+// Replays the draft and then every transaction in time order, so we know who
+// owned each player at any moment. The draft roster counts from the start of
+// the first scoring week.
+function buildHistory() {
+  const h = {};
+  const push = (pid, t, rid) => (h[pid] ||= []).push({ t, rid });
+  for (const [pid, rid] of Object.entries(state.draftOwner)) push(pid, -Infinity, rid);
+  for (const tx of state.transactions) {
+    const t = tx.status_updated || tx.created;
+    for (const pid of Object.keys(tx.drops || {})) push(pid, t, null);
+    for (const [pid, rid] of Object.entries(tx.adds || {})) push(pid, t, rid);
+  }
+  // Safety net: anyone on a roster now that the history can't explain is treated as owned all along.
+  for (const team of state.teams) for (const pid of team.playerIds) {
+    if (ownerAt(h, pid, Infinity) !== team.rosterId) {
+      if (!h[pid]) push(pid, -Infinity, team.rosterId);
+      state.warnings.push(`Roster history for player ${pid} didn't match Sleeper's current roster.`);
+    }
+  }
+  state.history = h;
+}
+
+// Who owned the player just before time t (a move at kickoff is too late).
+function ownerAt(h, pid, t) {
+  let owner = null;
+  for (const e of h[pid] || []) { if (e.t < t) owner = e.rid; else break; }
+  return owner;
+}
+
+// The moment a player's week locks: his game's kickoff. Players with no game
+// (bye, eliminated) lock at the week's last kickoff, or now if that's still ahead.
+function lockTime(pid, wi) {
+  const k = state.kickoffs[wi];
+  const team = state.players[pid]?.team;
+  if (k && k.teams[team] != null) return k.teams[team];
+  if (k && k.last != null) return Math.min(k.last, Date.now());
+  return Date.now();
 }
 
 // ───────────────────────── Scoring ─────────────────────────
@@ -276,10 +374,15 @@ function weekHasData(wi) {
 }
 
 function computeAll() {
+  const allPids = Object.keys(state.history);
+  // For each week, which team each player's points belong to (owner at his kickoff).
+  const weekOwner = CONFIG.weeks.map((w, wi) =>
+    weekHasData(wi) ? Object.fromEntries(allPids.map(pid => [pid, ownerAt(state.history, pid, lockTime(pid, wi))])) : null);
   for (const team of state.teams) {
+    team.current = new Set(team.playerIds);
     team.weeks = CONFIG.weeks.map((w, wi) => {
-      if (!weekHasData(wi)) return null;
-      const roster = team.playerIds.map(id => {
+      if (!weekOwner[wi]) return null;
+      const roster = allPids.filter(pid => weekOwner[wi][pid] === team.rosterId).map(id => {
         const meta = state.players[id] || { name: id, pos: [], team: '' };
         const st = state.stats[wi][id];
         return { id, ...meta, pts: st && st.gp ? fantasyPoints(st) : null };
@@ -451,10 +554,13 @@ function renderTeam() {
 
   const rank = [...teams].sort((a, b) => b.total - a.total).findIndex(t => t === team) + 1;
   const pos = p => `<span class="pos">${esc((p.pos || []).join('/') || '?')}</span>`;
+  const gone = id => team.current.has(id) ? '' : ' <span class="tag" title="No longer on this roster; keeps the points he scored while rostered">dropped</span>';
 
   if (state.selectedWeek === 'season') {
-    const rows = team.playerIds.map(id => {
-      const meta = state.players[id] || { name: id, pos: [], team: '' };
+    const ids = new Set(team.playerIds);
+    team.weeks.forEach(w => w && [...w.lineup.map(l => l.player).filter(Boolean), ...w.bench].forEach(p => ids.add(p.id)));
+    const rows = [...ids].map(id => {
+      const meta = { id, ...(state.players[id] || { name: id, pos: [], team: '' }) };
       let total = 0, counted = 0, started = 0, games = 0;
       team.weeks.forEach(w => {
         if (!w) return;
@@ -468,7 +574,7 @@ function renderTeam() {
     const playedWeeks = team.weeks.filter(Boolean).length;
     $('teamSummary').innerHTML = `<div>Rank<b>#${rank}</b></div><div>Season total<b>${fmt(team.total)}</b></div><div>Weeks played<b>${playedWeeks}</b></div>`;
     $('teamTable').innerHTML = `<thead><tr><th>Player</th><th>Pos</th><th class="hide-sm">NFL</th><th class="num">Counted pts</th><th class="num">All pts</th><th class="num">Weeks counted</th></tr></thead><tbody>` +
-      rows.map(r => `<tr${r.started ? '' : ' class="bench"'}><td>${esc(r.meta.name)}</td><td>${pos(r.meta)}</td><td class="hide-sm sec">${esc(r.meta.team)}</td><td class="num"><b>${fmt(r.counted)}</b></td><td class="num sec">${fmt(r.total)}</td><td class="num sec">${r.started} / ${playedWeeks}</td></tr>`).join('') + `</tbody>`;
+      rows.map(r => `<tr${r.started ? '' : ' class="bench"'}><td>${esc(r.meta.name)}${gone(r.meta.id)}</td><td>${pos(r.meta)}</td><td class="hide-sm sec">${esc(r.meta.team)}</td><td class="num"><b>${fmt(r.counted)}</b></td><td class="num sec">${fmt(r.total)}</td><td class="num sec">${r.started} / ${playedWeeks}</td></tr>`).join('') + `</tbody>`;
     return;
   }
 
@@ -479,7 +585,7 @@ function renderTeam() {
   $('teamSummary').innerHTML = `<div>${esc(CONFIG.weeks[wi].label)} score<b>${fmt(wk.total)}</b></div><div>Left on bench<b>${fmt(benchPts)}</b></div><div>Season rank<b>#${rank}</b></div>`;
   const pts = p => p.pts == null ? '<span class="muted" title="No stats yet: not played, bye, or out">–</span>' : fmt(p.pts);
   const row = (label, p, cls = '') => p
-    ? `<tr class="${cls}"><td class="slot">${esc(label)}</td><td>${esc(p.name)}</td><td>${pos(p)}</td><td class="hide-sm sec">${esc(p.team)}</td><td class="num">${cls ? pts(p) : `<b>${pts(p)}</b>`}</td></tr>`
+    ? `<tr class="${cls}"><td class="slot">${esc(label)}</td><td>${esc(p.name)}${gone(p.id)}</td><td>${pos(p)}</td><td class="hide-sm sec">${esc(p.team)}</td><td class="num">${cls ? pts(p) : `<b>${pts(p)}</b>`}</td></tr>`
     : `<tr><td class="slot">${esc(label)}</td><td class="muted" colspan="4">Empty</td></tr>`;
   $('teamTable').innerHTML = `<thead><tr><th>Slot</th><th>Player</th><th>Pos</th><th class="hide-sm">NFL</th><th class="num">Pts</th></tr></thead><tbody>` +
     wk.lineup.map(l => row(SLOT_LABEL[l.slot] || l.slot, l.player)).join('') +
@@ -494,7 +600,16 @@ function renderAll() {
   renderChart();
   renderWeekly();
   renderTeam();
-  $('foot').innerHTML = `Data from the Sleeper API, refreshed every ${CONFIG.autoRefreshMinutes} minutes while this page is open. Live stats can lag a few minutes and Sleeper applies stat corrections during the week, so totals may shift slightly.`;
+  const noKickoffs = CONFIG.weeks.filter((w, i) => weekHasData(i) && !state.kickoffs[i]?.ok).map(w => w.label);
+  const warn = [
+    ...(noKickoffs.length ? [`Couldn't load game times for ${noKickoffs.join(', ')}, so those weeks use current rosters until the next refresh.`] : []),
+    ...state.warnings,
+  ];
+  if (warn.length) console.warn(warn);
+  $('foot').innerHTML =
+    `<b>Roster locks:</b> a player's points for a week go to the team that had him when his game kicked off. Adding a player after his game doesn't earn those points, and dropping him afterward doesn't lose them.<br><br>` +
+    (noKickoffs.length ? `<span class="err">${esc(warn[0])}</span><br><br>` : '') +
+    `Data from the Sleeper API (stats, rosters, transactions) and ESPN (kickoff times), refreshed every ${CONFIG.autoRefreshMinutes} minutes while this page is open. Live stats can lag a few minutes and Sleeper applies stat corrections during the week, so totals may shift slightly.`;
 }
 
 let busy = false;
@@ -505,7 +620,11 @@ async function refresh() {
   $('refresh').textContent = 'Refreshing…';
   try {
     if (!state.league) await loadLeague();
-    await loadStats();
+    else await loadRosters();
+    await Promise.all([loadStats(), loadTransactions(), loadKickoffs()]);
+    state.warnings = [];
+    buildHistory();
+    await loadMissingPlayers();
     renderAll();
   } catch (e) {
     $('subtitle').innerHTML = `<span class="err">Couldn't reach Sleeper: ${esc(e.message)}. Try Refresh.</span>`;
