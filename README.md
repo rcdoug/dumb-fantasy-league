@@ -7,7 +7,7 @@ A single web page (`index.html`) that reads the league straight from the Sleeper
 - The CPU-drafted 6th roster (no manager) is ignored.
 - **Roster locks:** a player's points for a week go to whichever team had him when his game kicked off. The page replays the draft plus every Sleeper add/drop/trade in time order, and gets kickoff times from ESPN's public scoreboard. (Sleeper doesn't lock anything itself because the league is set up as a 2027-season league.)
 - **No double dipping:** dropping a player whose game has already kicked off doesn't free his roster spot until that week's games are over. A pickup that needs the spot starts counting the following week (the team page lists it as "held").
-- **Projections** (Sleeper's, scored with league settings) for this week and next: in the team detail dropdown, in the points-by-week grid, and in an **available players** table (last week's points, this week's and next week's projections, with search, position filter and sorting). Current and upcoming weeks use today's roster; past weeks use the roster at each kickoff.
+- **Projections** (Sleeper's, scored with league settings) for the upcoming week only: in the team detail dropdown, in the points-by-week grid, and in an **available players** table (last week's points and the upcoming week's projection, with search, position filter and sorting). The upcoming week uses today's roster; past weeks use the roster at each kickoff.
 - Refreshes every 3 minutes while the page is open (projections every 15).
 
 There is no server or database: friends' browsers call Sleeper directly, so any static host works.

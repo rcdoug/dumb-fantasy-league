@@ -218,7 +218,7 @@ const state = {
   history: {},         // player_id -> [{ t, rid }] ownership timeline
   kickoffs: [],        // per scoring week: { teams: {NFL abbr -> kickoff ms}, last, final, ok }
   proj: {},            // scoring week index -> { at, map: { player_id -> { pts, opp } } }
-  projWeeks: [],       // week indexes shown with projections (this week and next)
+  projWeeks: [],       // week indexes shown with projections (just the upcoming week)
   currentWi: -1,       // the first scoring week that isn't finished
   rostered: new Set(), // every player on any Sleeper roster right now (CPU team included)
   warnings: [],
@@ -321,12 +321,12 @@ function currentWeekIndex() {
   });
 }
 
-// Sleeper's projections for this week and next. The feed also carries every
+// Sleeper's projections for the upcoming week. The feed also carries every
 // player's name, current NFL team, injury status and opponent.
 const PROJ_CACHE_MS = 15 * 60 * 1000;
 async function loadProjections() {
   const cur = state.currentWi = currentWeekIndex();
-  state.projWeeks = cur < 0 ? [] : [cur, cur + 1].filter(i => i < CONFIG.weeks.length);
+  state.projWeeks = cur < 0 ? [] : [cur];   // only the upcoming week
   const positions = ['QB', 'RB', 'WR', 'TE'].map(p => `position[]=${p}`).join('&');
   await Promise.all(state.projWeeks.map(async wi => {
     if (state.proj[wi] && Date.now() - state.proj[wi].at < PROJ_CACHE_MS) return;
@@ -520,7 +520,7 @@ function computeAll() {
   for (const team of state.teams) {
     team.current = new Set(team.playerIds);
     team.weeks = [];   // actual best-ball lineups (only weeks with games played)
-    team.proj = [];    // projected lineups (this week and next)
+    team.proj = [];    // projected lineup (upcoming week only)
     CONFIG.weeks.forEach((w, wi) => {
       team.weeks[wi] = team.proj[wi] = null;
       if (!weekOwner[wi]) return;
@@ -764,7 +764,7 @@ function renderTeam() {
       `<tr class="divider"><td colspan="7">Bench</td></tr>` +
       projWk.bench.map(p => row('BN', p, 'bench')).join('') + `</tbody>`;
     $('teamNote').innerHTML = `Lineup is picked on projected points: real points (bold under Pts) once a player's game has kicked off, Sleeper's projection (bold under Proj) before that.` +
-      (wi > state.currentWi ? ' Roster shown is today\'s roster.' : '');
+      (weekHasData(wi) ? '' : ' Roster shown is today\'s roster.');
   } else {
     const wk = team.weeks[wi];
     if (!wk) { $('teamSummary').innerHTML = ''; $('teamTable').innerHTML = '<tbody><tr><td class="muted">No games yet this week.</td></tr></tbody>'; return; }
