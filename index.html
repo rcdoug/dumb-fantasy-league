@@ -150,6 +150,7 @@
     </div>
     <div class="summary" id="teamSummary"></div>
     <div class="scroll"><table id="teamTable"></table></div>
+    <div class="foot" id="teamNote" style="margin-top:10px"></div>
   </section>
 
   <div class="foot" id="foot"></div>
@@ -267,17 +268,18 @@ async function loadKickoffs() {
     try {
       const d = await getJSON(`${ESPN}?dates=${CONFIG.season}&seasontype=${seasontype}&week=${week}`);
       const teams = {};
-      let last = null, final = d.events?.length > 0;
+      let first = null, last = null, final = d.events?.length > 0;
       for (const ev of d.events || []) {
         const comp = ev.competitions[0];
         const t = Date.parse(comp.date || ev.date);
         for (const c of comp.competitors) teams[ESPN_TEAM_FIX[c.team.abbreviation] || c.team.abbreviation] = t;
+        first = Math.min(first ?? t, t);
         last = Math.max(last ?? t, t);
         if (!comp.status?.type?.completed) final = false;
       }
-      state.kickoffs[wi] = { teams, last, final, ok: true };
+      state.kickoffs[wi] = { teams, first, last, final, ok: true };
     } catch {
-      state.kickoffs[wi] = prev || { teams: {}, last: null, final: false, ok: false };
+      state.kickoffs[wi] = prev || { teams: {}, first: null, last: null, final: false, ok: false };
     }
   }));
 }
@@ -291,7 +293,10 @@ async function loadStats() {
 
 // Look up anyone we don't have a name/position for (free-agent pickups).
 async function loadMissingPlayers() {
-  const ids = new Set([...Object.keys(state.history), ...state.teams.flatMap(t => t.playerIds)]);
+  const ids = new Set([
+    ...Object.keys(state.draftOwner), ...state.teams.flatMap(t => t.playerIds),
+    ...state.transactions.flatMap(tx => [...Object.keys(tx.adds || {}), ...Object.keys(tx.drops || {})]),
+  ]);
   const missing = [...ids].filter(pid => !state.players[pid]);
   await Promise.all(missing.map(async pid => {
     try {
@@ -305,15 +310,72 @@ async function loadMissingPlayers() {
 // Replays the draft and then every transaction in time order, so we know who
 // owned each player at any moment. The draft roster counts from the start of
 // the first scoring week.
+//
+// No "double dipping": once a player's game has kicked off, dropping him
+// doesn't free his roster spot until that week's games are over. A pickup
+// that needs the spot is held and starts counting the following week, so no
+// team ever gets more than a full roster's worth of players in one week.
 function buildHistory() {
   const h = {};
   const push = (pid, t, rid) => (h[pid] ||= []).push({ t, rid });
-  for (const [pid, rid] of Object.entries(state.draftOwner)) push(pid, -Infinity, rid);
+  const maxRoster = state.league.roster_positions.length;
+  const roster = {};   // roster_id -> Set of players currently on it
+  const ghosts = {};   // roster_id -> [{ pid, until }]: dropped after kickoff, spot still taken
+  const pending = {};  // roster_id -> [{ pid, at, wi }]: pickups waiting for the week to end
+  const list = (o, rid) => (o[rid] ||= []);
+  const team = rid => (roster[rid] ||= new Set());
+  state.held = [];
+
+  // The scoring week whose games are under way at time t, if any.
+  const weekInProgress = t => {
+    const wi = state.kickoffs.findIndex(k => k && k.first != null && k.first < t && t < k.last);
+    return wi < 0 ? null : wi;
+  };
+  const playedAlready = (pid, wi, t) => {
+    const k = state.kickoffs[wi].teams[state.players[pid]?.team];
+    return k != null && k <= t;
+  };
+  // Expire held spots and put held pickups on the roster once their week is over.
+  const settle = t => {
+    for (const rid in ghosts) ghosts[rid] = ghosts[rid].filter(g => g.until >= t);
+    for (const rid in pending) {
+      pending[rid] = pending[rid].filter(p => {
+        if (p.at > t) return true;
+        team(rid).add(p.pid); push(p.pid, p.at, +rid);
+        return false;
+      });
+    }
+  };
+
+  for (const [pid, rid] of Object.entries(state.draftOwner)) { team(rid).add(pid); push(pid, -Infinity, rid); }
+
   for (const tx of state.transactions) {
     const t = tx.status_updated || tx.created;
-    for (const pid of Object.keys(tx.drops || {})) push(pid, t, null);
-    for (const [pid, rid] of Object.entries(tx.adds || {})) push(pid, t, rid);
+    settle(t);
+    const wi = weekInProgress(t);
+    for (const [pid, rid] of Object.entries(tx.drops || {})) {
+      const waiting = list(pending, rid).findIndex(p => p.pid === pid);
+      if (waiting >= 0) { list(pending, rid).splice(waiting, 1); continue; }   // dropped before he ever counted
+      team(rid).delete(pid);
+      push(pid, t, null);
+      if (wi != null && playedAlready(pid, wi, t)) list(ghosts, rid).push({ pid, until: state.kickoffs[wi].last });
+    }
+    for (const [pid, rid] of Object.entries(tx.adds || {})) {
+      const used = team(rid).size + list(ghosts, rid).length + list(pending, rid).length;
+      if (wi != null && used >= maxRoster) {
+        const at = state.kickoffs[wi].last + 1;
+        list(pending, rid).push({ pid, at, wi });
+        state.held.push({ pid, rid, wi, t });
+      } else {
+        team(rid).add(pid); push(pid, t, rid);
+      }
+    }
   }
+  // Pickups still waiting on the current week.
+  for (const rid in pending) for (const p of pending[rid]) push(p.pid, p.at, +rid);
+  // A held pickup that was dropped again before it ever counted isn't worth showing.
+  state.held = state.held.filter(x => (h[x.pid] || []).some(e => e.rid === x.rid && e.t > x.t));
+  for (const pid in h) h[pid].sort((a, b) => a.t - b.t);
   // Safety net: anyone on a roster now that the history can't explain is treated as owned all along.
   for (const team of state.teams) for (const pid of team.playerIds) {
     if (ownerAt(h, pid, Infinity) !== team.rosterId) {
@@ -555,6 +617,7 @@ function renderTeam() {
   const rank = [...teams].sort((a, b) => b.total - a.total).findIndex(t => t === team) + 1;
   const pos = p => `<span class="pos">${esc((p.pos || []).join('/') || '?')}</span>`;
   const gone = id => team.current.has(id) ? '' : ' <span class="tag" title="No longer on this roster; keeps the points he scored while rostered">dropped</span>';
+  $('teamNote').innerHTML = '';
 
   if (state.selectedWeek === 'season') {
     const ids = new Set(team.playerIds);
@@ -591,6 +654,12 @@ function renderTeam() {
     wk.lineup.map(l => row(SLOT_LABEL[l.slot] || l.slot, l.player)).join('') +
     `<tr class="divider"><td colspan="5">Bench</td></tr>` +
     wk.bench.map(p => row('BN', p, 'bench')).join('') + `</tbody>`;
+  const held = state.held.filter(x => x.rid === team.rosterId && x.wi === wi);
+  if (held.length) {
+    const when = t => new Date(t).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+    $('teamNote').innerHTML = `<b>Held until next week:</b> ` + held.map(x => `${esc(state.players[x.pid]?.name || x.pid)} (picked up ${when(x.t)})`).join(', ') +
+      `. These were added after a dropped player's game had already started, so the roster spot wasn't free yet.`;
+  }
 }
 
 function renderAll() {
@@ -607,7 +676,8 @@ function renderAll() {
   ];
   if (warn.length) console.warn(warn);
   $('foot').innerHTML =
-    `<b>Roster locks:</b> a player's points for a week go to the team that had him when his game kicked off. Adding a player after his game doesn't earn those points, and dropping him afterward doesn't lose them.<br><br>` +
+    `<b>Roster locks:</b> a player's points for a week go to the team that had him when his game kicked off. Adding a player after his game doesn't earn those points, and dropping him afterward doesn't lose them. ` +
+    `Dropping a player whose game has started doesn't free his roster spot until that week's games are over, so a pickup that needs the spot starts counting the next week.<br><br>` +
     (noKickoffs.length ? `<span class="err">${esc(warn[0])}</span><br><br>` : '') +
     `Data from the Sleeper API (stats, rosters, transactions) and ESPN (kickoff times), refreshed every ${CONFIG.autoRefreshMinutes} minutes while this page is open. Live stats can lag a few minutes and Sleeper applies stat corrections during the week, so totals may shift slightly.`;
 }
@@ -623,8 +693,8 @@ async function refresh() {
     else await loadRosters();
     await Promise.all([loadStats(), loadTransactions(), loadKickoffs()]);
     state.warnings = [];
+    await loadMissingPlayers();   // positions/teams are needed to know whose game has started
     buildHistory();
-    await loadMissingPlayers();
     renderAll();
   } catch (e) {
     $('subtitle').innerHTML = `<span class="err">Couldn't reach Sleeper: ${esc(e.message)}. Try Refresh.</span>`;
@@ -638,7 +708,7 @@ async function refresh() {
 $('refresh').onclick = refresh;
 setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, CONFIG.autoRefreshMinutes * 60 * 1000);
 let resizeTimer;
-window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => state.league && renderChart(), 150); });
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => state.teams[0]?.weeks && renderChart(), 150); });
 refresh();
 </script>
 </body>
